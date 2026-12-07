@@ -96,10 +96,6 @@ class TmbApiClient:
         self._app_key = app_key
         # line_code -> {alias -> (iTransit station code, every alias for that stop)}
         self._metro_group_index: dict[str, dict[str, tuple[str, frozenset[str]]]] = {}
-        # None until a branch-line request decides it. False sticks: the
-        # /estacions/{id} path is not supported and the query-string form is
-        # used from then on.
-        self._branch_path_supported: bool | None = None
 
     async def _get(self, url: str, params: dict[str, Any] | None = None) -> Any:
         request_params = {"app_id": self._app_id, "app_key": self._app_key, **(params or {})}
@@ -283,42 +279,15 @@ class TmbApiClient:
     async def _async_metro_payload(self, station_code: str, line_code: str | None) -> Any:
         """Load the iTransit payload for one station.
 
-        Classic lines use `?estacions=`. L9/L10 use the station path plus
-        `codi_linia`, which is the form that actually returns those branches.
-        A 400/404 on that path is remembered and the query-string form is
-        used afterwards; other errors still propagate.
-
-        L9/L10 also need `temps_teoric=true`. iTransit lists the station and
-        the branch, but leaves `propers_trens` empty unless scheduled times
-        are requested. L1–L5 publish live predictions and do not need it.
+        Both forms are `?estacions=`. L9/L10 also send `temps_teoric=true`:
+        without it the station comes back with every `propers_trens` list
+        empty. The line is filtered afterwards. L1–L5 publish live
+        predictions and do not need the flag.
         """
-        if not line_code:
-            return await self._get(
-                f"{API_BASE_URL}/itransit/metro/estacions",
-                {"estacions": station_code},
-            )
-        params = {"codi_linia": line_code, "temps_teoric": "true"}
-        if self._branch_path_supported is False:
-            return await self._get(
-                f"{API_BASE_URL}/itransit/metro/estacions",
-                {"estacions": station_code, **params},
-            )
-        try:
-            payload = await self._get(
-                f"{API_BASE_URL}/itransit/metro/estacions/{station_code}",
-                params,
-            )
-        except TmbApiError as err:
-            message = str(err)
-            if "HTTP 404" not in message and "HTTP 400" not in message:
-                raise
-            self._branch_path_supported = False
-            return await self._get(
-                f"{API_BASE_URL}/itransit/metro/estacions",
-                {"estacions": station_code, **params},
-            )
-        self._branch_path_supported = True
-        return payload
+        params = {"estacions": station_code}
+        if line_code:
+            params["temps_teoric"] = "true"
+        return await self._get(f"{API_BASE_URL}/itransit/metro/estacions", params)
 
     async def async_get_metro_arrivals(
         self, station_code: str, line_code: str | None = None
