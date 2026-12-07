@@ -14,8 +14,8 @@ by https://developer.tmb.cat/):
 - `itransit/metro/estacions`: real-time metro arrivals. The response is not
   scoped to a single line — it returns every line serving the requested
   station — so one call per station code covers every line there, same as
-  iBus. L9/L10 are the exception to *which* code that call must use: see
-  `_METRO_GROUP_STATION_LINES`.
+  iBus. L9/L10 use that same catalog station code and also request
+  scheduled times: see `_METRO_GROUP_STATION_LINES`.
 - `planner/plan`: point-to-point multimodal trip planning.
 """
 from __future__ import annotations
@@ -60,14 +60,12 @@ class Arrival(TypedDict):
     eta_sec: int
 
 
-# L9 and L10 are published as separate branches (L9N/L9S/L10N/L10S), each
-# with its own CODI_ESTACIO. iTransit does not key those branches by that
-# catalog code. It keys them by ID_GRUP_ESTACIO, the physical station,
-# which only differs at interchanges: La Sagrera L9N is catalog station
-# 930 but the same group id 133 that L1 already uses. Asking iTransit for
-# 930 returns no trains, so the sensor stays unknown while L1 at the same
-# station (queried as 133) works. Everywhere else on those branches the
-# two ids are equal, so resolving the group id is a no-op.
+# L9 and L10 are published as separate branches (L9N/L9S/L10N/L10S). Each
+# branch has its own CODI_ESTACIO, and that is the id iTransit expects in
+# `estacions`. ID_GRUP_ESTACIO is the physical station and, at an
+# interchange, it is the classic line's code: Fondo L9N is 942, while 140
+# is L1 and returns only L1. These branches also need `temps_teoric=true`;
+# without it `propers_trens` comes back empty.
 _METRO_GROUP_STATION_LINES = frozenset({"L9N", "L9S", "L10N", "L10S"})
 
 
@@ -94,8 +92,6 @@ class TmbApiClient:
         self._session = session
         self._app_id = app_id
         self._app_key = app_key
-        # line_code -> {alias -> (iTransit station code, every alias for that stop)}
-        self._metro_group_index: dict[str, dict[str, tuple[str, frozenset[str]]]] = {}
 
     async def _get(self, url: str, params: dict[str, Any] | None = None) -> Any:
         request_params = {"app_id": self._app_id, "app_key": self._app_key, **(params or {})}
@@ -237,44 +233,16 @@ class TmbApiClient:
     ) -> tuple[str, frozenset[str], str | None]:
         """Return `(request_station, accepted_station_codes, line_scope)`.
 
-        `line_scope` is set only for L9/L10. Those branches are requested
-        with their line code, because an unfiltered station call answers
-        for the classic line that owns that id (133 is L1 at La Sagrera)
-        and leaves the branch out. For every other line `line_scope` is
-        None and the catalog stop code is used unchanged.
+        `line_scope` is set only for L9/L10, so those calls add
+        `temps_teoric=true`. The station id stays the catalog
+        `CODI_ESTACIO` already stored on the sensor. Replacing it with
+        `ID_GRUP_ESTACIO` asks for the other line at an interchange:
+        Fondo L9N is 942, and 140 is L1.
         """
         stop_code = str(stop_code)
         if line_name.strip().upper() not in _METRO_GROUP_STATION_LINES:
             return stop_code, frozenset({stop_code}), None
-
-        index = self._metro_group_index.get(line_code)
-        if index is None:
-            index = await self._async_load_metro_group_index(line_code)
-        resolved = index.get(stop_code)
-        if resolved is None:
-            return stop_code, frozenset({stop_code}), line_code
-        query, aliases = resolved
-        return query, aliases, line_code
-
-    async def _async_load_metro_group_index(
-        self, line_code: str
-    ) -> dict[str, tuple[str, frozenset[str]]]:
-        payload = await self._get(f"{API_BASE_URL}/transit/linies/metro/{line_code}/estacions")
-        index: dict[str, tuple[str, frozenset[str]]] = {}
-        for feature in payload.get("features", []):
-            props = feature.get("properties", {})
-            catalog = _as_str(props, ["CODI_ESTACIO", "codi_estacio"])
-            group = _as_str(props, ["ID_GRUP_ESTACIO", "id_grup_estacio"])
-            per_line = _as_str(props, ["CODI_ESTACIO_LINIA", "codi_estacio_linia"])
-            query = group or per_line or catalog
-            if not query:
-                continue
-            aliases = frozenset(code for code in (catalog, group, per_line) if code)
-            entry = (query, aliases)
-            for code in aliases:
-                index[code] = entry
-        self._metro_group_index[line_code] = index
-        return index
+        return stop_code, frozenset({stop_code}), line_code
 
     async def _async_metro_payload(self, station_code: str, line_code: str | None) -> Any:
         """Load the iTransit payload for one station.

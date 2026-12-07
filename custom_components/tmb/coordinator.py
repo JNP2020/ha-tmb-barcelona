@@ -18,11 +18,10 @@ produces zero matches — the field to filter on is mode-dependent. Metro
 also accepts the display name, because L9/L10 branch rows sometimes
 identify themselves by `nom_linia` (`L9N`) rather than `CODI_LINIA`.
 
-L9N/L9S/L10N/L10S have a second mismatch, on the station id. Their catalog
-`CODI_ESTACIO` is not the id iTransit answers to at interchange stations
-(La Sagrera L9N is 930 in the catalog and 133, the shared group id, on
-iTransit). The coordinator asks for the group id and then keeps a train
-when the echoed `codi_estacio` is either one. See `TmbApiClient.async_metro_stop_query`.
+L9/L10 keep the catalog `CODI_ESTACIO` and add `temps_teoric=true`.
+Their `ID_GRUP_ESTACIO` is the other line's station at an interchange
+(Fondo L9N is 942; 140 is L1), so it must not be used as the request id.
+See `TmbApiClient.async_metro_stop_query`.
 
 Unlike FGC's static daily timetable, iBus/iMetro only ever report
 currently-imminent arrivals, so it's normal and expected for a configured
