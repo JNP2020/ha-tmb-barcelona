@@ -14,7 +14,14 @@ matching `CONF_LINE_NAME`, which is populated from the catalog's
 `NOM_LINIA`), while `itransit/metro/estacions` reports the same internal
 numeric code the catalog uses as `CONF_LINE_CODE` (`codi_linia`/
 `CODI_LINIA`). Filtering arrivals by the wrong one of the two silently
-produces zero matches — the field to filter on is mode-dependent.
+produces zero matches — the field to filter on is mode-dependent. Metro
+also accepts the display name, because L9/L10 branch rows sometimes
+identify themselves by `nom_linia` (`L9N`) rather than `CODI_LINIA`.
+
+L9/L10 keep the catalog `CODI_ESTACIO` and add `temps_teoric=true`.
+Their `ID_GRUP_ESTACIO` is the other line's station at an interchange
+(Fondo L9N is 942; 140 is L1), so it must not be used as the request id.
+See `TmbApiClient.async_metro_stop_query`.
 
 Unlike FGC's static daily timetable, iBus/iMetro only ever report
 currently-imminent arrivals, so it's normal and expected for a configured
@@ -83,6 +90,21 @@ def _parse_hhmmss(value: str) -> int:
     return int(hours) * 3600 + int(minutes) * 60 + int(seconds)
 
 
+def _matches_line(arrival: Arrival, mode: str, line_code: str, line_name: str) -> bool:
+    """Whether one arrival belongs to the configured line.
+
+    Buses are matched on the display code only. Metro matches either the
+    catalog code or the display name, so an L9N train still counts when
+    iTransit labels it `L9N` instead of `94`.
+    """
+    got_code = arrival["line_code"].strip().upper()
+    got_name = arrival["line_name"].strip().upper()
+    if mode == MODE_BUS:
+        return got_code == line_name.strip().upper()
+    wanted = {line_code.strip().upper(), line_name.strip().upper()}
+    return got_code in wanted or got_name in wanted
+
+
 def _in_quiet_hours(now_sec: int, start: str, end: str) -> bool:
     """Whether `now_sec` falls in [start, end), wrapping past midnight if end <= start."""
     start_sec = _parse_hhmmss(start)
@@ -131,17 +153,20 @@ class TmbCoordinator(DataUpdateCoordinator[dict[str, list[Arrival]]]):
                     "Could not refresh GTFS schedule data, polling normally: %s", err
                 )
 
-        stop_arrivals_cache: dict[tuple[str, str], list[Arrival]] = {}
+        stop_arrivals_cache: dict[tuple[str, str, str], list[Arrival]] = {}
 
-        async def _fetch(mode: str, code: str) -> list[Arrival]:
-            cache_key = (mode, code)
+        async def _fetch(mode: str, code: str, line_code: str | None = None) -> list[Arrival]:
+            # line_code is part of the key so an L9N call scoped to line 94
+            # is not reused as the unfiltered payload for L1 at the same
+            # physical station.
+            cache_key = (mode, code, line_code or "")
             if cache_key in stop_arrivals_cache:
                 return stop_arrivals_cache[cache_key]
             try:
                 if mode == MODE_BUS:
                     arrivals = await self._client.async_get_bus_arrivals(code)
                 else:
-                    arrivals = await self._client.async_get_metro_arrivals(code)
+                    arrivals = await self._client.async_get_metro_arrivals(code, line_code)
             except TmbAuthError as err:
                 raise ConfigEntryAuthFailed("Invalid TMB app_id/app_key") from err
             except TmbApiError as err:
@@ -168,14 +193,40 @@ class TmbCoordinator(DataUpdateCoordinator[dict[str, list[Arrival]]]):
                 continue
 
             self.skip_reasons[key] = SERVICE_STATUS_OK
-            # ibus reports display codes (NOM_LINIA); itransit reports the
-            # catalog's internal numeric code (CODI_LINIA) — see module docstring.
-            line_filter = line_name if mode == MODE_BUS else item[CONF_LINE_CODE]
-            all_arrivals = await _fetch(mode, stop_code)
+            request_code = stop_code
+            accepted_stations = frozenset({str(stop_code)})
+            line_scope: str | None = None
+            if mode != MODE_BUS:
+                try:
+                    request_code, accepted_stations, line_scope = (
+                        await self._client.async_metro_stop_query(
+                            line_name, item[CONF_LINE_CODE], stop_code
+                        )
+                    )
+                except TmbAuthError as err:
+                    raise ConfigEntryAuthFailed("Invalid TMB app_id/app_key") from err
+                except TmbApiError as err:
+                    _LOGGER.warning(
+                        "Could not resolve iTransit station code for %s at %s, "
+                        "querying %s: %s",
+                        line_name,
+                        stop_code,
+                        stop_code,
+                        err,
+                    )
+                if request_code != str(stop_code):
+                    _LOGGER.debug(
+                        "Metro %s stop %s is queried on iTransit as station %s",
+                        line_name,
+                        stop_code,
+                        request_code,
+                    )
+            all_arrivals = await _fetch(mode, request_code, line_scope)
             matching = [
                 arrival
                 for arrival in all_arrivals
-                if arrival["line_code"].strip().upper() == line_filter.strip().upper()
+                if _matches_line(arrival, mode, item[CONF_LINE_CODE], line_name)
+                and (mode == MODE_BUS or arrival["station_code"] in accepted_stations)
             ]
             matching.sort(key=lambda arrival: arrival["eta_sec"])
             result[key] = matching

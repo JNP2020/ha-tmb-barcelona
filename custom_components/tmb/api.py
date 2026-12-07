@@ -12,9 +12,10 @@ by https://developer.tmb.cat/):
   returns empty results regardless of the line passed), returning every line
   serving that stop; callers filter client-side.
 - `itransit/metro/estacions`: real-time metro arrivals. The response is not
-  scoped by the `estacions` query param the way you'd expect — it returns
-  every line's data, so one call per station code covers every line serving
-  that station, same as iBus.
+  scoped to a single line — it returns every line serving the requested
+  station — so one call per station code covers every line there, same as
+  iBus. L9/L10 use that same catalog station code and also request
+  scheduled times: see `_METRO_GROUP_STATION_LINES`.
 - `planner/plan`: point-to-point multimodal trip planning.
 """
 from __future__ import annotations
@@ -53,8 +54,19 @@ class StopInfo(TypedDict):
 
 class Arrival(TypedDict):
     line_code: str
+    line_name: str
+    station_code: str
     destination: str
     eta_sec: int
+
+
+# L9 and L10 are published as separate branches (L9N/L9S/L10N/L10S). Each
+# branch has its own CODI_ESTACIO, and that is the id iTransit expects in
+# `estacions`. ID_GRUP_ESTACIO is the physical station and, at an
+# interchange, it is the classic line's code: Fondo L9N is 942, while 140
+# is L1 and returns only L1. These branches also need `temps_teoric=true`;
+# without it `propers_trens` comes back empty.
+_METRO_GROUP_STATION_LINES = frozenset({"L9N", "L9S", "L10N", "L10S"})
 
 
 class Itinerary(TypedDict):
@@ -207,6 +219,8 @@ class TmbApiClient:
             arrivals.append(
                 Arrival(
                     line_code=str(line),
+                    line_name="",
+                    station_code="",
                     destination=str(destination),
                     eta_sec=int(eta_sec) if eta_sec is not None else int(eta_min) * 60,
                 )
@@ -214,35 +228,77 @@ class TmbApiClient:
         arrivals.sort(key=lambda arrival: arrival["eta_sec"])
         return arrivals
 
-    async def async_get_metro_arrivals(self, station_code: str) -> list[Arrival]:
+    async def async_metro_stop_query(
+        self, line_name: str, line_code: str, stop_code: str
+    ) -> tuple[str, frozenset[str], str | None]:
+        """Return `(request_station, accepted_station_codes, line_scope)`.
+
+        `line_scope` is set only for L9/L10, so those calls add
+        `temps_teoric=true`. The station id stays the catalog
+        `CODI_ESTACIO` already stored on the sensor. Replacing it with
+        `ID_GRUP_ESTACIO` asks for the other line at an interchange:
+        Fondo L9N is 942, and 140 is L1.
+        """
+        stop_code = str(stop_code)
+        if line_name.strip().upper() not in _METRO_GROUP_STATION_LINES:
+            return stop_code, frozenset({stop_code}), None
+        return stop_code, frozenset({stop_code}), line_code
+
+    async def _async_metro_payload(self, station_code: str, line_code: str | None) -> Any:
+        """Load the iTransit payload for one station.
+
+        Both forms are `?estacions=`. L9/L10 also send `temps_teoric=true`:
+        without it the station comes back with every `propers_trens` list
+        empty. The line is filtered afterwards. L1–L5 publish live
+        predictions and do not need the flag.
+        """
+        params = {"estacions": station_code}
+        if line_code:
+            params["temps_teoric"] = "true"
+        return await self._get(f"{API_BASE_URL}/itransit/metro/estacions", params)
+
+    async def async_get_metro_arrivals(
+        self, station_code: str, line_code: str | None = None
+    ) -> list[Arrival]:
         """Fetch real-time metro arrivals for a station.
 
         `temps_arribada` is an absolute epoch-millisecond timestamp (matching
         the response's own `timestamp` field), not a relative countdown, so
         it has to be converted to "seconds from now" against the current
         wall-clock time.
+
+        Station filtering is left to the caller. One response carries every
+        line serving the station, and on L9/L10 the echoed `codi_estacio`
+        is not always the code that was requested.
         """
-        payload = await self._get(
-            f"{API_BASE_URL}/itransit/metro/estacions", {"estacions": station_code}
-        )
+        payload = await self._async_metro_payload(station_code, line_code)
         now_ms = time.time() * 1000
         arrivals: list[Arrival] = []
         for line in payload.get("linies") or []:
-            line_code = line.get("codi_linia")
-            if line_code is None:
+            parent_code = line.get("codi_linia")
+            if parent_code is None:
                 continue
+            parent_name = str(line.get("nom_linia") or "")
             for station in line.get("estacions") or []:
-                if str(station.get("codi_estacio")) != str(station_code):
+                echoed_station = station.get("codi_estacio")
+                if echoed_station is None:
                     continue
                 for path in station.get("linies_trajectes") or []:
                     destination = path.get("desti_trajecte") or "?"
+                    # The trajecte carries the branch identity (L9N vs L10N
+                    # share a station). Fall back to the parent line when a
+                    # trajecte omits it, which is what L1–L5 responses do.
+                    path_code = path.get("codi_linia")
+                    path_name = path.get("nom_linia")
                     for train in path.get("propers_trens") or []:
                         arrival_ms = train.get("temps_arribada")
                         if not isinstance(arrival_ms, (int, float)):
                             continue
                         arrivals.append(
                             Arrival(
-                                line_code=str(line_code),
+                                line_code=str(path_code if path_code is not None else parent_code),
+                                line_name=str(path_name if path_name else parent_name),
+                                station_code=str(echoed_station),
                                 destination=str(destination),
                                 eta_sec=max(0, int((arrival_ms - now_ms) / 1000)),
                             )
