@@ -287,21 +287,26 @@ class TmbApiClient:
         `codi_linia`, which is the form that actually returns those branches.
         A 400/404 on that path is remembered and the query-string form is
         used afterwards; other errors still propagate.
+
+        L9/L10 also need `temps_teoric=true`. iTransit lists the station and
+        the branch, but leaves `propers_trens` empty unless scheduled times
+        are requested. L1–L5 publish live predictions and do not need it.
         """
         if not line_code:
             return await self._get(
                 f"{API_BASE_URL}/itransit/metro/estacions",
                 {"estacions": station_code},
             )
+        params = {"codi_linia": line_code, "temps_teoric": "true"}
         if self._branch_path_supported is False:
             return await self._get(
                 f"{API_BASE_URL}/itransit/metro/estacions",
-                {"estacions": station_code, "codi_linia": line_code},
+                {"estacions": station_code, **params},
             )
         try:
             payload = await self._get(
                 f"{API_BASE_URL}/itransit/metro/estacions/{station_code}",
-                {"codi_linia": line_code},
+                params,
             )
         except TmbApiError as err:
             message = str(err)
@@ -310,7 +315,7 @@ class TmbApiClient:
             self._branch_path_supported = False
             return await self._get(
                 f"{API_BASE_URL}/itransit/metro/estacions",
-                {"estacions": station_code, "codi_linia": line_code},
+                {"estacions": station_code, **params},
             )
         self._branch_path_supported = True
         return payload
